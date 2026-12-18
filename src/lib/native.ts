@@ -3,6 +3,7 @@
 // Native helpers for the Android app (Capacitor). Everything is a no-op on
 // the web, and plugins are loaded lazily so the web bundle stays small.
 
+import { LocalNotifications } from "@capacitor/local-notifications";
 import { nextRing, type AlarmConfig } from "@/lib/alarm";
 import { randomMentorQuote } from "@/lib/quotes";
 
@@ -92,13 +93,14 @@ export function setIslandMode(mode: IslandMode) {
 
 // ── Local notifications (work while the app is closed, no internet) ───
 
-async function notifications() {
-  const { LocalNotifications } = await import("@capacitor/local-notifications");
-  return LocalNotifications;
-}
+// IMPORTANT: a Capacitor plugin object must NEVER be returned from an async function or awaited itself.
+// Its `then` property is a fake native method, so `await plugin` never finishes — that froze every
+// notification call (permission popup, schedule, alarm, test) in earlier builds. Keep this synchronous.
+type NotificationsPlugin = typeof LocalNotifications;
+const notifications = (): NotificationsPlugin => LocalNotifications;
 
 const PERM_KEY = "habits-native-notify";
-const BUILD_TAG = "notify-fix v3";
+const BUILD_TAG = "notify-fix v4 (plugin-await bug fixed)";
 let lastError = "";
 const noteError = (where: string, e: unknown) => {
   lastError = `${where}: ${e instanceof Error ? e.message : String(e)}`;
@@ -125,7 +127,7 @@ export function nativeNotifyGranted(): boolean {
 export async function permissionGranted(): Promise<boolean> {
   if (!IS_APK) return false;
   try {
-    const perm = await (await notifications()).checkPermissions();
+    const perm = await notifications().checkPermissions();
     const ok = perm.display === "granted";
     try {
       localStorage.setItem(PERM_KEY, ok ? "granted" : "denied");
@@ -145,7 +147,7 @@ function ensureChannels(): Promise<void> {
   if (!channelsReady) {
     channelsReady = (async () => {
       try {
-        const ln = await notifications();
+        const ln = notifications();
         await ln
           .createChannel({
             id: CH_NUDGE,
@@ -180,7 +182,7 @@ export async function requestNativeNotifications(exactAlarm = false): Promise<bo
   if (!IS_APK) return false;
   let granted = false;
   try {
-    const ln = await notifications();
+    const ln = notifications();
     let perm = await ln.checkPermissions();
     if (perm.display !== "granted") perm = await ln.requestPermissions();
     granted = perm.display === "granted";
@@ -207,12 +209,12 @@ export async function requestNativeNotifications(exactAlarm = false): Promise<bo
 }
 
 async function cancel(ids: number[]) {
-  const ln = await notifications();
+  const ln = notifications();
   await ln.cancel({ notifications: ids.map((id) => ({ id })) }).catch(() => undefined);
 }
 
 async function clearDelivered(ids: number[]) {
-  const ln = await notifications();
+  const ln = notifications();
   await ln.removeDeliveredNotificationsById({ ids }).catch(() => undefined);
 }
 
@@ -244,7 +246,7 @@ export async function scheduleNativeQuotes(enabled: boolean) {
         if (items.length >= QUOTE_IDS.length) break;
       }
     }
-    if (items.length) await (await notifications()).schedule({ notifications: items });
+    if (items.length) await notifications().schedule({ notifications: items });
   } catch (e) {
     noteError("quotes", e);
   }
@@ -274,7 +276,7 @@ export async function scheduleNativeReminder(pendingNames: string[], enabled: bo
         schedule: { at, allowWhileIdle: true },
       });
     }
-    if (items.length) await (await notifications()).schedule({ notifications: items });
+    if (items.length) await notifications().schedule({ notifications: items });
   } catch (e) {
     noteError("reminder", e);
   }
@@ -308,7 +310,7 @@ export async function scheduleNativeAlarm(cfg: AlarmConfig | null, overrideAt?: 
       schedule: { at: new Date(first.getTime() + i * 60_000), allowWhileIdle: true },
       extra: { alarm: true },
     }));
-    await (await notifications()).schedule({ notifications: notificationsList });
+    await notifications().schedule({ notifications: notificationsList });
   } catch (e) {
     noteError("alarm", e);
   }
@@ -331,7 +333,7 @@ export async function testNativeNotification(seconds = 15): Promise<"sent" | "de
   try {
     if (!(await requestNativeNotifications())) return "denied";
     await ensureChannels();
-    await (await notifications()).schedule({
+    await notifications().schedule({
       notifications: [
         {
           id: TEST_ID,
@@ -358,9 +360,9 @@ export function lastNativeError(): string {
 export async function nativeDiagnostics(): Promise<string[]> {
   const out: string[] = [`Build: ${BUILD_TAG} · APK mode: ${IS_APK ? "yes" : "NO (notifications are APK-only)"}`];
   if (!IS_APK) return out;
-  let ln: Awaited<ReturnType<typeof notifications>>;
+  let ln: NotificationsPlugin;
   try {
-    ln = await notifications();
+    ln = notifications();
     out.push("Notification plugin: loaded ✅");
   } catch (e) {
     out.push(`Notification plugin: FAILED ❌ ${e instanceof Error ? e.message : String(e)}`);
@@ -399,12 +401,10 @@ export function onNativeAlarmTap(callback: () => void): () => void {
   if (!IS_APK) return () => undefined;
   let remove: (() => void) | null = null;
   let disposed = false;
-  void notifications()
-    .then((ln) =>
-      ln.addListener("localNotificationActionPerformed", (action) => {
-        if ((action.notification?.extra as { alarm?: boolean } | undefined)?.alarm) callback();
-      }),
-    )
+  notifications()
+    .addListener("localNotificationActionPerformed", (action) => {
+      if ((action.notification?.extra as { alarm?: boolean } | undefined)?.alarm) callback();
+    })
     .then((handle) => {
       if (disposed) void handle.remove();
       else remove = () => void handle.remove();
